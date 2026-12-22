@@ -1,0 +1,53 @@
+[package]
+name = "warpgate-tui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A terminal interface for Warpgate with browser sign-in, SSH, SFTP, and port forwarding"
+repository = "https://github.com/Comprehensive-Computing/warp"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["warpgate", "ssh", "sftp", "tui", "port-forwarding"]
+categories = ["command-line-utilities", "network-programming"]
+include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[[bin]]
+name = "warp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+ctrlc = "3"
+dirs = "6"
+keyring = "4.2"
+open = "5.4"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+russh-sftp = "4"
+fuzzy-matcher = "0.3"
+gethostname = "1"
+jiff = { version = "1", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "fs", "io-util", "macros", "net", "time", "sync"] }
+toml = "1"
+tower-http = { version = "0.6", features = ["cors"] }
+tungstenite = "0.29"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+which = "8"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["fs"] }
+
+[dev-dependencies]
+keyring-core = "1"
+tower = { version = "0.5", features = ["util"] }
