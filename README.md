@@ -1,6 +1,6 @@
 # warp
 
-warp is a [Warpgate](https://warpgate.null.page/) TUI that just does the thing.
+warp is a [Warpgate](https://warpgate.null.page/) TUI that doesn't keep you waiting.
 
 ## get started
 
