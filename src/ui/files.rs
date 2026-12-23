@@ -56,6 +56,32 @@ fn valid(name: &str) -> bool {
         && !name.contains(char::is_control)
 }
 
+// Remote files can have names that Windows interprets as devices. Keep them
+// visible so the user can supply another name in the download prompt.
+#[cfg(any(windows, test))]
+fn windows_filename(name: &str) -> bool {
+    if !valid(name) || name.ends_with([' ', '.']) || name.contains(['<', '>', '"', '|', '?', '*']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    !matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 fn remote_path(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
 }
@@ -273,6 +299,11 @@ impl Browser {
             return Ok(String::new());
         };
         ensure!(valid(&value), "Choose a single filename");
+        #[cfg(windows)]
+        ensure!(
+            !download || windows_filename(&value),
+            "Choose a valid Windows filename"
+        );
         let local = self.local.join(if download { &value } else { name });
         let remote = remote_path(&self.remote, if download { name } else { &value });
         ui.message(title, name)?;
@@ -302,9 +333,10 @@ impl Browser {
         loop {
             let mut page = 1;
             ui.terminal.draw(|f| {
-                let palette=prefs.settings.theme.palette();
-let body = screen(
-                    f,palette,
+                let palette = prefs.settings.theme.palette();
+                let body = screen(
+                    f,
+                    palette,
                     "SFTP",
                     &target.name,
                     if self.active == 1 {
@@ -325,17 +357,35 @@ let body = screen(
                         .areas(area)
                 };
                 page = area.height.saturating_sub(3).max(1) as usize;
+                let mut local_settings = *prefs.settings;
+                if cfg!(windows) {
+                    local_settings.sftp.permissions = false;
+                    local_settings.sftp.owner = false;
+                    local_settings.sftp.group = false;
+                }
                 self.panes[0].render(
                     f,
                     panes[0],
                     &local_label,
                     &self.local.to_string_lossy(),
                     self.active == 0,
+                    local_settings,
+                );
+                self.panes[1].render(
+                    f,
+                    panes[1],
+                    &remote_label,
+                    &self.remote,
+                    self.active == 1,
                     *prefs.settings,
                 );
-                self.panes[1].render(f, panes[1], &remote_label, &self.remote, self.active == 1,*prefs.settings);
                 if notice.is_empty() {
-                    f.render_widget(" i Details   p Permissions   F4 Settings".fg(palette.muted), status);
+                    let help = if cfg!(windows) && self.active == 0 {
+                        " i Details   F4 Settings"
+                    } else {
+                        " i Details   p Permissions   F4 Settings"
+                    };
+                    f.render_widget(help.fg(palette.muted), status);
                 } else {
                     f.render_widget(notice.as_str().fg(palette.notice), status);
                 }
@@ -530,6 +580,27 @@ mod tests {
             assert!(rows[5].ends_with("  45769114 B"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn windows_downloads_require_a_regular_filename() {
+        for name in [
+            "con",
+            "NUL.log",
+            "aux .txt",
+            "LPT9",
+            "COM¹.txt",
+            "file.",
+            "a b ",
+            "a:b",
+            "a?",
+            "C:\\key",
+        ] {
+            assert!(!windows_filename(name), "{name}");
+        }
+        for name in ["auxiliary", "COM10", ".profile", "Report 1.txt"] {
+            assert!(windows_filename(name), "{name}");
+        }
     }
 
     #[test]

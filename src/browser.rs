@@ -47,7 +47,26 @@ impl Browser {
     }
 
     pub fn executable(self) -> Result<(&'static str, PathBuf)> {
-        self.find(|name| which::which(name).ok())
+        self.find(|name| {
+            which::which(name).ok().or_else(|| {
+                if name != "firefox" {
+                    return None;
+                }
+                #[cfg(target_os = "macos")]
+                let mut roots = [Some(PathBuf::from("/")), dirs::home_dir()]
+                    .into_iter()
+                    .flatten()
+                    .map(|root| root.join("Applications/Firefox.app/Contents/MacOS/firefox"));
+                #[cfg(windows)]
+                let mut roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+                    .into_iter()
+                    .filter_map(std::env::var_os)
+                    .map(|root| PathBuf::from(root).join("Mozilla Firefox/firefox.exe"));
+                #[cfg(not(any(target_os = "macos", windows)))]
+                let mut roots = std::iter::empty::<PathBuf>();
+                roots.find(|path| path.is_file())
+            })
+        })
     }
 
     fn find(self, lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<(&'static str, PathBuf)> {

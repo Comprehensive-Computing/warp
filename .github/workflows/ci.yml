@@ -5,20 +5,57 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
       - run: rustup component add --toolchain stable rustfmt clippy
-      - run: cargo +stable fmt --check
+      - if: runner.os == 'Linux'
+        run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
-      - run: cargo +stable package --locked
+      - if: runner.os == 'Linux'
+        run: cargo +stable package --locked
+      - name: Build and smoke-test the release binary
+        if: inputs.release
+        shell: bash
+        run: |
+          version=$(bash .github/scripts/version.sh "$GITHUB_REF_NAME")
+          cargo +stable build --locked --release --target "${{ matrix.target }}"
+          binary="target/${{ matrix.target }}/release/warp"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          test "$("$binary" --version | tr -d '\r')" = "warp $version"
+          "$binary" --help
+          bash .github/scripts/archive.sh "${{ matrix.target }}" "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release
+        with:
+          name: warp-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true

@@ -68,6 +68,14 @@ impl crate::browser::LoginUi for Ui {
     }
 }
 
+// Older Windows consoles can render the picker without bracketed paste.
+fn enable_paste() -> Result<()> {
+    match execute!(stdout(), EnableBracketedPaste) {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        result => Ok(result?),
+    }
+}
+
 impl Ui {
     pub fn set_theme(&mut self, theme: Theme) {
         self.palette = theme.palette();
@@ -88,7 +96,7 @@ impl Ui {
             terminal: ratatui::try_init()?,
             palette: Theme::default().palette(),
         };
-        execute!(stdout(), EnableBracketedPaste)?;
+        enable_paste()?;
         Ok(ui)
     }
 
@@ -109,12 +117,8 @@ impl Ui {
         enable_raw_mode()?;
         // A remote full-screen program may have switched buffers. Start a
         // fresh alternate screen before clearing and redrawing the picker.
-        execute!(
-            stdout(),
-            LeaveAlternateScreen,
-            EnterAlternateScreen,
-            EnableBracketedPaste
-        )?;
+        execute!(stdout(), LeaveAlternateScreen, EnterAlternateScreen)?;
+        enable_paste()?;
         self.terminal.clear()?;
         result
     }

@@ -313,7 +313,11 @@ fn details(ui: &mut Ui, entry: &Entry, host: &str, path: &str) -> Result<bool> {
                 palette,
                 "File details",
                 host,
-                "  ↑↓ Scroll   p Permissions   Esc Back",
+                if attrs.permissions.is_some() {
+                    "  ↑↓ Scroll   p Permissions   Esc Back"
+                } else {
+                    "  ↑↓ Scroll   Esc Back"
+                },
             );
             let lines = fields
                 .iter()
@@ -331,7 +335,7 @@ fn details(ui: &mut Ui, entry: &Entry, host: &str, path: &str) -> Result<bool> {
         })?;
         match read()? {
             Input::Key(KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i')) => return Ok(false),
-            Input::Key(KeyCode::Char('p')) => return Ok(true),
+            Input::Key(KeyCode::Char('p')) if attrs.permissions.is_some() => return Ok(true),
             Input::Key(KeyCode::Down) => offset = offset.saturating_add(1),
             Input::Key(KeyCode::Up) => offset = offset.saturating_sub(1),
             _ => (),
