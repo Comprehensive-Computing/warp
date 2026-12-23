@@ -94,7 +94,7 @@ impl Account {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Target {
     pub name: String,
     pub group: String,
@@ -134,8 +134,6 @@ pub trait Transport {
 pub struct Gateway<T> {
     pub browser: T,
     pub origin: String,
-    pub ssh_host: Option<String>,
-    pub ssh_port: Option<u16>,
 }
 
 impl<T: Transport> Gateway<T> {
@@ -171,20 +169,15 @@ impl<T: Transport> Gateway<T> {
             "Invalid SSH username"
         );
         let url = Url::parse(&self.origin)?;
-        let endpoint = self
-            .ssh_host
-            .as_deref()
-            .or_else(|| data["external_hosts"]["ssh"].as_str())
+        let endpoint = data["external_hosts"]["ssh"]
+            .as_str()
             .or_else(|| data["external_host"].as_str())
             .or_else(|| url.host_str())
             .context("Missing SSH host")?;
-        let port = match (self.ssh_port, data["ports"].get("ssh")) {
-            (Some(value), _) => value,
-            (_, Some(Value::Null)) => bail!("SSH is disabled on this Warpgate server"),
-            (_, Some(number)) => {
-                serde_json::from_value(number.clone()).context("Invalid SSH port")?
-            }
-            (_, None) => 2222,
+        let port = match data["ports"].get("ssh") {
+            Some(Value::Null) => bail!("SSH is disabled on this Warpgate server"),
+            Some(number) => serde_json::from_value(number.clone()).context("Invalid SSH port")?,
+            None => 2222,
         };
         ensure!(port > 0, "Invalid SSH port");
         Ok(Some(Account {
@@ -304,8 +297,6 @@ mod tests {
     fn mock(replies: Vec<Reply>) -> Gateway<MockBrowser> {
         Gateway {
             origin: "https://gate.example:8888".into(),
-            ssh_host: None,
-            ssh_port: None,
             browser: MockBrowser {
                 replies: RefCell::new(replies.into()),
                 calls: RefCell::default(),
@@ -391,8 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_overrides() {
-        let mut gateway = mock(vec![
+    fn uses_advertised_endpoint_or_defaults() {
+        let gateway = mock(vec![
             ok(json!({"username":"alex"})),
             ok(
                 json!({"username":"alex","external_host":"alt","own_credential_management_allowed":false}),
@@ -407,11 +398,9 @@ mod tests {
         assert_eq!(account.host, "alt");
         assert!(!account.can_enroll);
         assert!(gateway.enroll(&account, &key(), "laptop").is_err());
-        gateway.ssh_host = Some("bastion".into());
-        gateway.ssh_port = Some(2223);
         assert_eq!(
             gateway.account().unwrap().unwrap().address(),
-            "alice@work @ bastion:2223"
+            "alice@work @ ssh.example:2022"
         );
     }
 

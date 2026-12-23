@@ -1,4 +1,5 @@
 mod browser;
+mod cli;
 mod config;
 mod gateway;
 mod ssh;
@@ -12,9 +13,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use clap_complete::ArgValueCompleter;
 
-use browser::{Browser, Driver, SavedLogin};
+use browser::{Browser, Driver, LoginUi, SavedLogin};
 use config::{Config, Profile};
 use gateway::{AccessError, Account, Gateway, KeyHints, Target, Transport};
 use ssh::{Identity, PublicKey};
@@ -29,59 +31,63 @@ struct Args {
     #[arg(env = "WARPGATE_URL")]
     server: Option<String>,
     /// Start with an existing private key or matching .pub path.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     identity: Option<PathBuf>,
-    /// Override the advertised gateway SSH hostname.
-    #[arg(long, value_parser = gateway::host)]
-    ssh_host: Option<String>,
-    /// Override the advertised gateway SSH port.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    ssh_port: Option<u16>,
     /// Override the saved browser preference (default: auto).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, global = true)]
     browser: Option<Browser>,
     /// Keep the managed browser open for refreshes, key registration and approvals.
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     keep_browser_open: Option<bool>,
     /// Ignore saved settings and logins and leave this run unsaved.
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_save: bool,
-    /// Remove the saved login for this server and revoke its API token.
-    #[arg(long, conflicts_with = "no_save")]
-    logout: bool,
 }
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Connect to an SSH device by name or fuzzy search.
+    Ssh {
+        #[arg(add = ArgValueCompleter::new(cli::complete_device))]
+        device: Option<String>,
+    },
+    /// Open the SFTP browser for a device by name or fuzzy search.
+    Sftp {
+        #[arg(add = ArgValueCompleter::new(cli::complete_device))]
+        device: Option<String>,
+    },
+    /// List accessible SSH devices.
+    List {
+        /// Print a JSON array for scripts.
+        #[arg(long)]
+        json: bool,
+        /// Only list devices in this group.
+        #[arg(long)]
+        group: Option<String>,
+    },
     /// Connect to the last successful SSH target.
     Reconnect,
+    /// Check dependencies, server connectivity and saved authentication.
+    Doctor,
+    /// Generate shell completions, including cached device names.
+    #[command(
+        after_help = "For Zsh, run `source <(warp completions zsh)` after compinit.
+For Bash, run `source <(warp completions bash)`.
+For Fish, run `warp completions fish | source`."
+    )]
+    Completions { shell: clap_complete::Shell },
+    /// Revoke and remove a saved login.
+    Logout {
+        /// Warpgate web address. Defaults to the last server used.
+        server: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    ensure!(
-        args.command.is_none() || !(args.logout || args.no_save),
-        "Reconnect requires saved history and cannot be combined with --logout or --no-save."
-    );
-    if args.logout {
-        let server = match args.server {
-            Some(server) => server,
-            None => Config::load()?
-                .last_server
-                .context("Specify the Warpgate server to log out of")?,
-        };
-        return SavedLogin::open(&gateway::origin(&server)?)?.logout();
-    }
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "Run warp in an interactive terminal"
-    );
-    // Ctrl+C is a raw key in Ratatui. During an OpenSSH prompt the child
-    // receives SIGINT directly and the parent should return to the picker.
-    ctrlc::set_handler(|| {})?;
-    let mut ui = Ui::start()?;
-    let result = run(&mut ui, args);
-    drop(ui);
+    clap_complete::CompleteEnv::with_factory(Args::command)
+        .var(cli::COMPLETE_VAR)
+        .complete();
+    let result = dispatch(Args::parse());
     if browser::REVOCATION_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
             "Couldn't confirm token revocation. Check your Warpgate profile under API tokens and remove the warp token for this run."
@@ -93,8 +99,37 @@ fn main() -> Result<()> {
     }
 }
 
+fn dispatch(args: Args) -> Result<()> {
+    match &args.command {
+        Some(Command::Completions { shell }) => return cli::completions(*shell),
+        Some(Command::Logout { server }) => {
+            ensure!(!args.no_save, "Logout requires saved credentials.");
+            let mut config = Config::load()?;
+            let address = server
+                .as_ref()
+                .or(args.server.as_ref())
+                .or(config.last_server.as_ref())
+                .context("Specify the Warpgate server to log out of")?;
+            let origin = gateway::origin(address)?;
+            SavedLogin::open(&origin)?.logout()?;
+            return config.forget_devices(&origin);
+        }
+        Some(Command::List { json, group }) => return cli::list(&args, *json, group.as_deref()),
+        Some(Command::Doctor) => return cli::doctor(&args),
+        Some(Command::Reconnect) => ensure!(!args.no_save, "Reconnect requires saved history."),
+        _ => {}
+    }
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "Run warp in an interactive terminal"
+    );
+    // Ctrl+C is a raw key in Ratatui. Let OpenSSH handle it during a session.
+    ctrlc::set_handler(|| {})?;
+    run(&mut Ui::start()?, args)
+}
+
 struct SessionState {
-    reconnect: bool,
+    command: Option<Command>,
     config: Config,
     login: Option<SavedLogin>,
     initial_identity: Option<Identity>,
@@ -136,7 +171,7 @@ fn run(ui: &mut Ui, args: Args) -> Result<()> {
     } else {
         Config::load()?
     };
-    let reconnect = args.command.is_some();
+    let reconnect = matches!(args.command, Some(Command::Reconnect));
     let origin = if reconnect {
         gateway::origin(
             args.server
@@ -163,14 +198,14 @@ fn run(ui: &mut Ui, args: Args) -> Result<()> {
         .as_ref()
         .map(|p| ssh::identity_path(p, false).map(Identity::File))
         .transpose()?;
-    let mut profile = config.configure(&origin, &args)?;
+    let mut profile = config.configure(&origin, &args);
     ui.set_theme(profile.settings.theme);
     if profile.browser == Browser::Auto {
         ui.message("Checking Warpgate browser support", &origin)?;
     }
     profile.browser = profile.browser.resolve(&origin)?;
     let mut state = SessionState {
-        reconnect,
+        command: args.command,
         config,
         login: None,
         initial_identity: identity,
@@ -179,9 +214,9 @@ fn run(ui: &mut Ui, args: Args) -> Result<()> {
     let mut cached = None;
     if !args.no_save && profile.browser == Browser::System {
         ui.message("Checking saved login", &origin)?;
-        match SavedLogin::open(&origin).and_then(|store| Ok((store.load()?, store))) {
-            Ok((saved, store)) => {
-                cached = saved.map(|api| Driver::System(Box::new(api)));
+        match SavedLogin::resume(&origin) {
+            Ok((store, saved)) => {
+                cached = saved;
                 state.login = Some(store);
             }
             Err(_) => state.notice = "Keyring unavailable. Login is temporary.".into(),
@@ -223,7 +258,7 @@ fn signed_out(error: &anyhow::Error) -> bool {
 }
 
 fn sign_in(
-    ui: &mut Ui,
+    ui: &mut dyn LoginUi,
     args: &Profile,
     origin: &str,
     cached: Option<Driver>,
@@ -246,8 +281,6 @@ fn sign_in(
             None => Driver::launch(args.browser, origin, ui)?,
         },
         origin: origin.to_owned(),
-        ssh_host: args.ssh_host.clone(),
-        ssh_port: args.ssh_port,
     };
     let start = Instant::now();
     let account = loop {
@@ -343,6 +376,9 @@ fn session(
         mut retained,
         cached_keys,
     } = load_targets(api, &account, retain)?;
+    state
+        .config
+        .cache_devices(&origin, &account.username, &targets);
     let mut notice = std::mem::take(&mut state.notice);
     let mut identity = state.initial_identity.take();
     if identity.is_none() {
@@ -376,25 +412,37 @@ fn session(
     picker.settings = state.config.settings(&origin);
     picker.recent = state.config.recent(&origin, &account.username);
     picker.replace(targets);
+    let direct = matches!(
+        state.command,
+        Some(Command::Ssh { .. } | Command::Sftp { .. })
+    );
+    let mut pending = match state.command.take() {
+        Some(Command::Reconnect) => {
+            let index = picker.select_last_target();
+            if index.is_none() {
+                notice = "Last target unavailable. Choose a device.".into();
+            }
+            index.map(Action::Connect)
+        }
+        Some(Command::Ssh { device }) => picker.open_device(device.as_deref(), false),
+        Some(Command::Sftp { device }) => picker.open_device(device.as_deref(), true),
+        _ => None,
+    };
 
     loop {
         let key = identity
             .as_ref()
             .map(Identity::label)
             .unwrap_or_else(|| "Choose on first connection  ·  Ctrl+K to set now".into());
-        let action = if std::mem::take(&mut state.reconnect) {
-            if let Some(index) = picker.select_last_target() {
-                Action::Connect(index)
-            } else {
-                notice = "Last target unavailable. Choose a device.".into();
-                continue;
-            }
+        let action = if let Some(action) = pending.take() {
+            action
         } else {
             ui.picker(&mut picker, &account.address(), &key, &notice)?
         };
         if action == Action::Quit {
             return Ok(());
         }
+        let one_shot = direct && matches!(action, Action::Files(_) | Action::Connect(_));
         let result = (|| -> Result<String> {
             if action == Action::Settings {
                 return Preferences {
@@ -408,8 +456,12 @@ fn session(
                 ui.message("Refreshing SSH targets", &account.address())?;
                 let (targets, cached_keys) =
                     web.with_api(ui, &account, |api| picker_data(api, &account, retain))?;
+                state
+                    .config
+                    .cache_devices(&origin, &account.username, &targets);
                 picker.replace(targets);
                 web.cached_keys = cached_keys;
+                state.config.save()?;
                 return Ok(format!("Loaded {} SSH targets.", picker.targets.len()));
             }
             if action == Action::Keys || identity.is_none() {
@@ -451,8 +503,14 @@ fn session(
                 }
                 Action::Forward(i) => return ui.forward(&account, &picker.targets[i], key),
                 Action::Connect(i) => {
-                    let (success, message) =
-                        connect(ui, &account, &picker.targets[i], key, picker.settings)?;
+                    let (success, message) = connect(
+                        ui,
+                        &account,
+                        &picker.targets[i],
+                        key,
+                        picker.settings,
+                        one_shot,
+                    )?;
                     if success {
                         let result = state.config.connected(
                             &origin,
@@ -470,6 +528,9 @@ fn session(
             }
             Ok(String::new())
         })();
+        if one_shot {
+            return result.map(|_| ());
+        }
         notice = match result {
             Ok(text) => text,
             Err(e) if signed_out(&e) || e.is::<Quit>() => return Err(e),
@@ -750,6 +811,7 @@ fn connect(
     target: &Target,
     identity: &Identity,
     settings: config::Settings,
+    one_shot: bool,
 ) -> Result<(bool, String)> {
     let mut command = ssh::command(account, target, identity, settings.ssh)?;
     ui.with_terminal(None, || {
@@ -767,6 +829,7 @@ fn connect(
                 },
             ))
         } else {
+            ensure!(!one_shot, "SSH exited with {status}.");
             println!("SSH exited with {status}.");
             println!("Press Enter to return to the picker.");
             io::stdin().read_line(&mut String::new())?;
@@ -824,8 +887,6 @@ mod tests {
         let api = Gateway {
             browser: TestBrowser(&Cell::new(false)),
             origin: "https://gate.example".into(),
-            ssh_host: None,
-            ssh_port: None,
         };
         let mut hints = api.key_hints()?;
         assert_eq!(KeyStatus::check(&path, None), KeyStatus::Unknown);
@@ -851,8 +912,6 @@ mod tests {
             let api = Gateway {
                 browser: TestBrowser(&closed),
                 origin: "https://gate.example".into(),
-                ssh_host: None,
-                ssh_port: None,
             };
             let account = api.account()?.unwrap();
             let LoadedTargets {
@@ -893,24 +952,17 @@ mod tests {
             "firefox",
             "-i",
             "~/.ssh/work",
-            "--ssh-host",
-            "[::1]",
-            "--ssh-port",
-            "2202",
             "gate.example.org",
         ])
         .unwrap();
         assert!(matches!(args.browser, Some(Browser::Firefox)));
-        assert_eq!(args.ssh_host.as_deref(), Some("::1"));
-        assert_eq!(args.ssh_port, Some(2202));
         assert_eq!(args.identity, Some(PathBuf::from("~/.ssh/work")));
     }
 
     #[test]
-    fn rejects_invalid_port_and_ssh_host() {
-        for value in ["0", "65536", "x"] {
-            assert!(Args::try_parse_from(["warp", "--ssh-port", value]).is_err());
+    fn rejects_removed_options() {
+        for option in ["--ssh-host", "--ssh-port", "--logout"] {
+            assert!(Args::try_parse_from(["warp", option, "2222"]).is_err());
         }
-        assert!(Args::try_parse_from(["warp", "--ssh-host", "alice@host"]).is_err());
     }
 }

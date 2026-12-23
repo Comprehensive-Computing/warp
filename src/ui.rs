@@ -55,6 +55,19 @@ impl Drop for MouseCapture {
     }
 }
 
+impl crate::browser::LoginUi for Ui {
+    fn message(&mut self, title: &str, hint: &str) -> Result<()> {
+        Ui::message(self, title, hint)
+    }
+
+    fn wait_for_login(&self, timeout: Duration) -> Result<()> {
+        if event::poll(timeout)? && matches!(read()?, Input::Key(KeyCode::Esc)) {
+            bail!(Quit);
+        }
+        Ok(())
+    }
+}
+
 impl Ui {
     pub fn set_theme(&mut self, theme: Theme) {
         self.palette = theme.palette();
@@ -114,13 +127,6 @@ impl Ui {
             lines.extend(hint.lines().map(Line::from));
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
         })?;
-        Ok(())
-    }
-
-    pub fn wait_for_login(&self, timeout: Duration) -> Result<()> {
-        if event::poll(timeout)? && matches!(read()?, Input::Key(KeyCode::Esc)) {
-            bail!(Quit);
-        }
         Ok(())
     }
 
@@ -421,6 +427,7 @@ pub struct Picker {
     pub settings: Settings,
     pub recent: Vec<String>,
     recent_only: bool,
+    files_on_enter: bool,
     // Folded group → selected device name, stable across target refreshes.
     folded: HashMap<String, String>,
     settings_button: Rect,
@@ -432,6 +439,37 @@ pub struct Picker {
 }
 
 impl Picker {
+    fn primary_action(&self) -> Option<Action> {
+        let i = self.selected()?;
+        Some(if self.files_on_enter {
+            Action::Files(i)
+        } else {
+            Action::Connect(i)
+        })
+    }
+
+    pub fn open_device(&mut self, device: Option<&str>, files: bool) -> Option<Action> {
+        self.files_on_enter = files;
+        let query = device.filter(|value| !value.trim().is_empty())?;
+        self.query = Field::from(query);
+        self.filter();
+        // A full name takes precedence over other devices containing the same text.
+        let mut exact = self
+            .visible
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| self.targets[i].name.eq_ignore_ascii_case(query));
+        if let Some((row, _)) = exact.next() {
+            if exact.next().is_some() {
+                return None;
+            }
+            self.state.select(Some(row));
+        } else if self.visible.len() != 1 {
+            return None;
+        }
+        self.primary_action()
+    }
+
     pub fn select_last_target(&mut self) -> Option<usize> {
         let name = self.recent.first()?;
         let index = self.targets.iter().position(|t| &t.name == name)?;
@@ -549,7 +587,7 @@ impl Picker {
             }
             Input::Control('k') | Input::Key(KeyCode::F(2)) => return Some(Action::Keys),
             Input::Control('r') | Input::Key(KeyCode::F(5)) => return Some(Action::Refresh),
-            Input::Key(KeyCode::Enter) => return Some(Action::Connect(self.selected()?)),
+            Input::Key(KeyCode::Enter) => return self.primary_action(),
             Input::Key(KeyCode::Esc) if self.query.text.is_empty() && self.recent_only => {
                 self.recent_only = false;
                 self.filter();
@@ -592,7 +630,11 @@ impl Picker {
             } else {
                 ""
             },
-            "  ↑↓ Move  Enter Connect  ^K Keys  ^R Reload  Esc Clear / quit",
+            if self.files_on_enter {
+                "  ↑↓ Move  Enter SFTP  ^K Keys  ^R Reload  Esc Clear / quit"
+            } else {
+                "  ↑↓ Move  Enter Connect  ^K Keys  ^R Reload  Esc Clear / quit"
+            },
         );
         let [filter, actions, list, summary, identity] = Layout::vertical([
             Constraint::Length(1),
@@ -723,6 +765,48 @@ mod tests {
                 description: "West".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn direct_commands_resolve_full_names_and_unique_fuzzy_matches() {
+        let mut picker = Picker::default();
+        let mut targets = devices();
+        targets.push(Target {
+            name: "edge".into(),
+            group: "Other".into(),
+            description: String::new(),
+        });
+        picker.replace(targets);
+        assert_eq!(
+            picker.open_device(Some("EDGE"), false),
+            Some(Action::Connect(3))
+        );
+        assert_eq!(
+            picker.open_device(Some("eg02"), true),
+            Some(Action::Files(1))
+        );
+        assert_eq!(picker.open_device(Some("no matches"), false), None);
+        assert_eq!(picker.selected(), None);
+    }
+
+    #[test]
+    fn ambiguous_sftp_search_keeps_enter_in_file_mode() {
+        let mut picker = Picker::default();
+        picker.replace(devices());
+        assert_eq!(picker.open_device(Some("edge"), true), None);
+        assert_eq!(picker.query.text, "edge");
+        assert_eq!(picker.visible.len(), 3);
+        picker.handle(Input::Key(KeyCode::Down));
+        assert_eq!(
+            picker.handle(Input::Key(KeyCode::Enter)),
+            Some(Action::Files(1))
+        );
+        picker.handle(Input::Key(KeyCode::Esc));
+        assert_eq!(picker.open_device(None, false), None);
+        assert_eq!(
+            picker.handle(Input::Key(KeyCode::Enter)),
+            Some(Action::Connect(0))
+        );
     }
 
     #[test]

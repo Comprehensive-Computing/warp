@@ -15,13 +15,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Browser,
+    Browser, Driver, LoginUi,
     callback::{self, Grant},
 };
-use crate::{
-    gateway::{self, Reply, Transport},
-    ui::Ui,
-};
+use crate::gateway::{self, Reply, Transport};
 
 pub static REVOCATION_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -59,6 +56,12 @@ impl SavedLogin {
             origin: origin.to_owned(),
             entry,
         })
+    }
+
+    pub fn resume(origin: &str) -> Result<(Self, Option<Driver>)> {
+        let store = Self::open(origin)?;
+        let driver = store.load()?.map(|api| Driver::System(Box::new(api)));
+        Ok((store, driver))
     }
 
     pub fn load(&self) -> Result<Option<UserApi>> {
@@ -133,6 +136,18 @@ fn browser_for_version(version: &str) -> Option<Browser> {
     })
 }
 
+pub fn probe(origin: &str) -> Result<()> {
+    let response = client()?
+        .get(format!("{origin}/@warpgate/api/info"))
+        .timeout(Duration::from_secs(5))
+        .send()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        let data: Value = response.error_for_status()?.json()?;
+        ensure!(data.is_object(), "Expected Warpgate server information");
+    }
+    Ok(())
+}
+
 pub(super) fn detect_browser(origin: &str) -> Result<Browser> {
     let client = client()?;
     Ok(select_browser(|path| {
@@ -166,7 +181,7 @@ fn select_browser(mut metadata: impl FnMut(&str) -> Option<Value>) -> Browser {
 }
 
 impl UserApi {
-    pub(super) fn authorize(origin: &str, ui: &mut Ui) -> Result<Self> {
+    pub(super) fn authorize(origin: &str, ui: &mut dyn LoginUi) -> Result<Self> {
         ensure!(
             gateway::origin(origin)? == origin,
             "Invalid Warpgate origin"

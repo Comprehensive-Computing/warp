@@ -6,14 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
     Args,
     browser::Browser,
-    gateway,
+    gateway::Target,
     ssh::{self, Identity},
 };
 
@@ -32,12 +32,12 @@ pub struct Config {
 pub struct Profile {
     pub browser: Browser,
     pub keep_browser_open: bool,
-    pub ssh_host: Option<String>,
-    pub ssh_port: Option<u16>,
     pub settings: Settings,
     username: Option<String>,
     identity: Option<Identity>,
     recent: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    devices: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -93,21 +93,24 @@ impl Config {
             .unwrap_or_default()
     }
 
-    pub fn connected(&mut self, origin: &str, username: &str, name: &str) -> Result<()> {
+    fn account_profile(&mut self, origin: &str, username: &str) -> &mut Profile {
         let profile = self.servers.entry(origin.into()).or_default();
         if profile.username.as_deref() != Some(username) {
             profile.recent.clear();
+            profile.devices.clear();
             profile.identity = None;
             profile.username = Some(username.into());
         }
+        profile
+    }
+
+    pub fn connected(&mut self, origin: &str, username: &str, name: &str) -> Result<()> {
+        let profile = self.account_profile(origin, username);
         profile.recent.retain(|item| item != name);
         profile.recent.insert(0, name.into());
         profile.recent.truncate(10);
         self.last_ssh_server = Some(origin.into());
-        if let Some(path) = &self.path {
-            self.write(path)?;
-        }
-        Ok(())
+        self.save()
     }
 
     pub fn temporary(&self) -> bool {
@@ -148,7 +151,7 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn configure(&mut self, origin: &str, args: &Args) -> Result<Profile> {
+    pub fn configure(&mut self, origin: &str, args: &Args) -> Profile {
         let profile = self.servers.entry(origin.into()).or_default();
         if let Some(browser) = args.browser {
             profile.browser = browser;
@@ -156,17 +159,34 @@ impl Config {
         if let Some(keep) = args.keep_browser_open {
             profile.keep_browser_open = keep;
         }
-        if let Some(host) = &args.ssh_host {
-            profile.ssh_host = Some(host.clone());
+        profile.clone()
+    }
+
+    pub fn device_names(&self, origin: &str) -> &[String] {
+        self.servers
+            .get(origin)
+            .map_or(&[], |profile| &profile.devices)
+    }
+
+    pub fn cache_devices(&mut self, origin: &str, username: &str, targets: &[Target]) {
+        let profile = self.account_profile(origin, username);
+        profile.devices = targets.iter().map(|t| t.name.clone()).collect();
+        self.last_server = Some(origin.into());
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(path) = &self.path {
+            self.write(path)?;
         }
-        if let Some(port) = args.ssh_port {
-            profile.ssh_port = Some(port);
+        Ok(())
+    }
+
+    pub fn forget_devices(&mut self, origin: &str) -> Result<()> {
+        if let Some(profile) = self.servers.get_mut(origin) {
+            profile.devices.clear();
+            self.save()?;
         }
-        if let Some(host) = &profile.ssh_host {
-            profile.ssh_host = Some(gateway::host(host)?);
-        }
-        ensure!(profile.ssh_port != Some(0), "Invalid saved SSH port");
-        Ok(profile.clone())
+        Ok(())
     }
 
     pub fn remember(
@@ -175,26 +195,18 @@ impl Config {
         username: &str,
         identity: Option<&Identity>,
     ) -> Result<()> {
-        let Some(path) = &self.path else {
+        if self.temporary() {
             return Ok(());
-        };
-        self.last_server = Some(origin.into());
-        let profile = self.servers.entry(origin.into()).or_default();
-        if profile.username.as_deref() != Some(username) {
-            profile.recent.clear();
         }
-        profile.username = Some(username.into());
-        profile.identity = identity.cloned();
+        self.last_server = Some(origin.into());
+        self.account_profile(origin, username).identity = identity.cloned();
 
-        self.write(path)
+        self.save()
     }
 
     pub fn save_settings(&mut self, origin: &str, settings: Settings) -> Result<()> {
         self.servers.entry(origin.into()).or_default().settings = settings;
-        if let Some(path) = &self.path {
-            self.write(path)?;
-        }
-        Ok(())
+        self.save()
     }
 
     fn write(&self, path: &Path) -> Result<()> {
@@ -263,17 +275,8 @@ mod tests {
         fs::write(&key, "private-test-data")?;
         let identity = Identity::File(key.clone());
         let mut config = Config::read(file.clone())?;
-        let args = Args::try_parse_from([
-            "tui",
-            "--browser",
-            "firefox",
-            "--ssh-host",
-            "ssh.example",
-            "--ssh-port",
-            "2201",
-            "--keep-browser-open",
-        ])?;
-        config.configure(A, &args)?;
+        let args = Args::try_parse_from(["tui", "--browser", "firefox", "--keep-browser-open"])?;
+        config.configure(A, &args);
         assert!(!file.exists());
         config.remember(A, "alex", Some(&identity))?;
         let data = fs::read_to_string(&file)?;
@@ -288,36 +291,49 @@ mod tests {
         let mut config = Config::read(file.clone())?;
         assert_eq!(config.last_server.as_deref(), Some(A));
         let plain = Args::try_parse_from(["tui"])?;
-        let profile = config.configure(A, &plain)?;
+        let profile = config.configure(A, &plain);
         assert!(profile.keep_browser_open);
         assert_eq!(profile.browser, Browser::Firefox);
-        assert_eq!(profile.ssh_port, Some(2201));
-        assert_eq!(profile.ssh_host.as_deref(), Some("ssh.example"));
         assert_eq!(config.identity(A, "alex")?, Some(identity));
         assert_eq!(config.identity(A, "bob")?, None);
-        let other = config.configure(B, &plain)?;
+        let other = config.configure(B, &plain);
         assert_eq!(other.browser, Browser::Auto);
-        assert!(other.ssh_host.is_none() && other.ssh_port.is_none());
         assert_eq!(config.identity(B, "alex")?, None);
         config.remember(B, "alex", Some(&Identity::Defaults))?;
 
         let mut config = Config::read(file)?;
         assert_eq!(config.last_server.as_deref(), Some(B));
         assert_eq!(config.identity(B, "alex")?, Some(Identity::Defaults));
-        let args = Args::try_parse_from([
-            "tui",
-            "--browser",
-            "auto",
-            "--ssh-port",
-            "2202",
-            "--keep-browser-open=false",
-        ])?;
-        let updated = config.configure(A, &args)?;
+        let args = Args::try_parse_from(["tui", "--browser", "auto", "--keep-browser-open=false"])?;
+        let updated = config.configure(A, &args);
         assert_eq!(updated.browser, Browser::Auto);
-        assert_eq!(updated.ssh_port, Some(2202));
         assert!(!updated.keep_browser_open);
         fs::remove_file(key)?;
         assert!(config.identity(A, "alex").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_names_are_scoped_to_the_server_and_account() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load_from(dir.path())?;
+        let target = Target {
+            name: "Docker VM".into(),
+            group: "Work".into(),
+            description: "Private".into(),
+        };
+        cfg.cache_devices(A, "alex", &[target]);
+        cfg.remember(A, "alex", Some(&Identity::Defaults))?;
+        cfg.connected(A, "alex", "Docker VM")?;
+        let mut cfg = Config::load_from(dir.path())?;
+        assert_eq!(cfg.device_names(A), ["Docker VM"]);
+        assert!(cfg.device_names(B).is_empty());
+        cfg.forget_devices(A)?;
+        assert!(Config::load_from(dir.path())?.device_names(A).is_empty());
+        assert_eq!(cfg.identity(A, "alex")?, Some(Identity::Defaults));
+        cfg.cache_devices(A, "bob", &[]);
+        assert!(cfg.identity(A, "bob")?.is_none());
+        assert!(cfg.recent(A, "bob").is_empty());
         Ok(())
     }
 
@@ -348,7 +364,10 @@ mod tests {
     fn settings_default_clean_and_persist_per_server() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
-        fs::write(&path, format!("[servers.'{A}']\nssh_port = 2222\n"))?;
+        fs::write(
+            &path,
+            format!("[servers.'{A}']\nssh_port = 2222\nssh_host = 'legacy'\n"),
+        )?;
         let mut config = Config::read(path.clone())?;
         let mut settings = config.settings(A);
         assert_eq!(settings, Settings::default());
@@ -363,7 +382,8 @@ mod tests {
         let config = Config::read(path)?;
         assert_eq!(config.settings(A), settings);
         assert_eq!(config.settings(B), Settings::default());
-        assert_eq!(config.servers[A].ssh_port, Some(2222));
+        let data = toml::to_string(&config)?;
+        assert!(!data.contains("ssh_port") && !data.contains("ssh_host"));
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 mod callback;
 mod firefox;
 mod system;
-pub use system::{REVOCATION_FAILED, SavedLogin};
+pub use system::{REVOCATION_FAILED, SavedLogin, probe};
 
 use std::{
     net::{Ipv4Addr, TcpListener},
@@ -46,6 +46,10 @@ impl Browser {
         system::detect_browser(origin)
     }
 
+    pub fn executable(self) -> Result<(&'static str, PathBuf)> {
+        self.find(|name| which::which(name).ok())
+    }
+
     fn find(self, lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<(&'static str, PathBuf)> {
         let candidates: &[&str] = match self {
             Self::Auto | Self::System => bail!("Expected a managed browser"),
@@ -68,19 +72,25 @@ impl Browser {
     }
 }
 
+/// Sign-in feedback goes to the terminal picker or the CLI's stderr.
+pub trait LoginUi {
+    fn message(&mut self, title: &str, hint: &str) -> Result<()>;
+    fn wait_for_login(&self, timeout: Duration) -> Result<()>;
+}
+
 pub enum Driver {
     System(Box<system::UserApi>),
     Managed(Box<dyn Transport>),
 }
 
 impl Driver {
-    pub fn launch(browser: Browser, origin: &str, ui: &mut crate::ui::Ui) -> Result<Self> {
+    pub fn launch(browser: Browser, origin: &str, ui: &mut dyn LoginUi) -> Result<Self> {
         if matches!(browser, Browser::System) {
             return Ok(Self::System(Box::new(system::UserApi::authorize(
                 origin, ui,
             )?)));
         }
-        let (name, path) = browser.find(|name| which::which(name).ok())?;
+        let (name, path) = browser.executable()?;
         if name == "firefox" {
             return Ok(Self::Managed(Box::new(firefox::Firefox::launch(
                 &path, origin,

@@ -23,7 +23,7 @@ use tokio::{
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-use crate::ui::Ui;
+use super::LoginUi;
 
 pub(super) struct Grant {
     pub token: HeaderValue,
@@ -126,7 +126,7 @@ fn login_url(origin: &str, host: &str, state: Uuid) -> String {
 }
 
 pub(super) async fn authorize(
-    ui: &mut Ui,
+    ui: &mut dyn LoginUi,
     origin: &str,
     origins: Vec<HeaderValue>,
 ) -> Result<Grant> {
